@@ -1,0 +1,6 @@
+# With compose.live.yml and compose.shared-proxy.yml: lets the shared proxy reach the media server's signalling port.
+services:
+  livekit:
+    networks:
+      default: {}
+      proxy: { aliases: [itqan-livekit] }
