@@ -24,6 +24,36 @@ Only Caddy listens on the internet. Postgres is not published at all, and record
 Decide **where the server is**. Student data (names, phone numbers, recordings) is stored on it; choose a region that
 satisfies your data-protection obligations (Egypt's PDPL, and your institution's own rules).
 
+## Deploying from GitHub (no commands on the server)
+
+The **Deploy** workflow (`.github/workflows/deploy.yml`) copies the current `main` to the server over SSH, writes `.env`,
+builds, starts, loads the Quran text and checks the result. It is started by hand and is safe to run again; each run backs
+up the database first (`/opt/itqan/backups`, last 7 kept).
+
+1. **DNS:** point the website name, the API name and (for live lessons) a third name at the server, e.g. `etqanhub.org`,
+   `api.etqanhub.org`, `live.etqanhub.org`.
+2. **SSH key:** on your computer run `ssh-keygen -t ed25519 -f itqan_deploy -N ""`. Add the contents of `itqan_deploy.pub` to
+   the server (your provider's "SSH keys" page, or `~/.ssh/authorized_keys`).
+3. **Repository secrets** (GitHub: Settings > Secrets and variables > Actions > New repository secret):
+
+   | Secret | Value |
+   |---|---|
+   | `VPS_HOST` | the server's IP address |
+   | `VPS_SSH_KEY` | the whole contents of the private file `itqan_deploy` |
+   | `ACME_EMAIL` | an address you read (HTTPS certificate notices) |
+   | `SUPPORT_EMAIL` | the mailbox shown on the public pages |
+   | `SENDGRID_API_KEY` | staff sign-in emails |
+   | `WHATSAPP_API_URL`, `WHATSAPP_API_KEY`, `WHATSAPP_TEMPLATE_NAMESPACE` | student sign-in codes |
+   | `VPS_USER` | only if the login is not `root` |
+
+   The database password, the JWT secret and the media-server secret are generated on the server the first time and never
+   leave it.
+4. **Run it:** Actions > Deploy > Run workflow. On the first run fill in the admin's email and name (and optionally a teacher
+   and a halaqa) to create the institution; the halaqa's join code is printed in the run's log. Leave those empty on later runs.
+5. Open the firewall for 80, 443 (tcp and udp), and for live lessons 7881/tcp and 7882/udp, in your provider's dashboard.
+
+The manual steps below do the same thing by hand.
+
 ## First deployment
 
 ```bash
