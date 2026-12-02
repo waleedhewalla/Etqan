@@ -1,0 +1,141 @@
+name: Deploy
+
+# Puts the current main branch on the server and (re)starts it. Started by hand: Actions tab, "Deploy", Run workflow.
+#
+# Repository secrets (Settings > Secrets and variables > Actions):
+#   VPS_HOST       the server's IP address                         (required)
+#   VPS_SSH_KEY    a private SSH key whose public half is on the server   (required)
+#   VPS_USER       login name, default root
+#   ACME_EMAIL     contact address for the HTTPS certificates      (required the first time)
+#   SENDGRID_API_KEY, WHATSAPP_API_URL, WHATSAPP_API_KEY, WHATSAPP_TEMPLATE_NAMESPACE   (sign-in messages)
+#   SUPPORT_EMAIL  mailbox shown on the public pages
+# The database password and the other internal secrets are made on the server and stay there.
+on:
+  workflow_dispatch:
+    inputs:
+      app_domain:
+        description: 'Website address (no https://)'
+        default: 'etqanhub.org'
+        required: true
+      api_domain:
+        description: 'API address'
+        default: 'api.etqanhub.org'
+        required: true
+      live_domain:
+        description: 'Live lessons address (empty = no live lessons)'
+        default: 'live.etqanhub.org'
+        required: false
+      admin_email:
+        description: 'First run only: email of the institution admin (empty = skip)'
+        required: false
+      admin_name:
+        description: 'First run only: admin name (Arabic)'
+        required: false
+      institution_name:
+        description: 'First run only: institution name (Arabic)'
+        required: false
+        default: 'كلية الأزهر للبنات'
+      teacher_email:
+        description: 'First run only: a teacher email (optional)'
+        required: false
+      teacher_name:
+        description: 'First run only: teacher name (Arabic)'
+        required: false
+      halaqa:
+        description: 'First run only: halaqa name (needs a teacher)'
+        required: false
+
+concurrency:
+  group: deploy
+  cancel-in-progress: false
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      VPS_HOST: ${{ secrets.VPS_HOST }}
+      VPS_USER: ${{ secrets.VPS_USER || 'root' }}
+      REMOTE_DIR: /opt/itqan
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the settings
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          missing=0
+          [ -n "$VPS_HOST" ]    || { echo "::error::Add the repository secret VPS_HOST (the server's IP address)."; missing=1; }
+          [ -n "$VPS_SSH_KEY" ] || { echo "::error::Add the repository secret VPS_SSH_KEY (a private SSH key for the server)."; missing=1; }
+          exit $missing
+
+      - name: Set up SSH
+        env:
+          VPS_SSH_KEY: ${{ secrets.VPS_SSH_KEY }}
+        run: |
+          install -m 700 -d ~/.ssh
+          printf '%s\n' "$VPS_SSH_KEY" > ~/.ssh/id_deploy && chmod 600 ~/.ssh/id_deploy
+          ssh-keyscan -T 15 -H "$VPS_HOST" >> ~/.ssh/known_hosts 2>/dev/null
+          [ -s ~/.ssh/known_hosts ] || { echo "::error::Could not reach $VPS_HOST on port 22. Check the address and the server's firewall."; exit 1; }
+
+      # Values go to the server in files, never on a command line, so they cannot be split or run by a shell.
+      - name: Write the settings files
+        env:
+          APP_DOMAIN: ${{ inputs.app_domain }}
+          API_DOMAIN: ${{ inputs.api_domain }}
+          LIVE_DOMAIN: ${{ inputs.live_domain }}
+          ACME_EMAIL: ${{ secrets.ACME_EMAIL }}
+          SUPPORT_EMAIL: ${{ secrets.SUPPORT_EMAIL }}
+          SENDGRID_API_KEY: ${{ secrets.SENDGRID_API_KEY }}
+          WHATSAPP_API_URL: ${{ secrets.WHATSAPP_API_URL }}
+          WHATSAPP_API_KEY: ${{ secrets.WHATSAPP_API_KEY }}
+          WHATSAPP_TEMPLATE_NAMESPACE: ${{ secrets.WHATSAPP_TEMPLATE_NAMESPACE }}
+          ADMIN_EMAIL: ${{ inputs.admin_email }}
+          ADMIN_NAME: ${{ inputs.admin_name }}
+          INSTITUTION_NAME: ${{ inputs.institution_name }}
+          TEACHER_EMAIL: ${{ inputs.teacher_email }}
+          TEACHER_NAME: ${{ inputs.teacher_name }}
+          HALAQA: ${{ inputs.halaqa }}
+        run: |
+          one_line() { case "$2" in *$'\n'*|*$'\r'*) echo "::error::$1 must be a single line."; exit 1 ;; esac; }
+          : > deploy.env
+          for key in APP_DOMAIN API_DOMAIN LIVE_DOMAIN ACME_EMAIL SUPPORT_EMAIL SENDGRID_API_KEY WHATSAPP_API_URL WHATSAPP_API_KEY WHATSAPP_TEMPLATE_NAMESPACE; do
+            value="${!key}"; one_line "$key" "$value"
+            [ -n "$value" ] && printf '%s=%s\n' "$key" "$value" >> deploy.env
+          done
+          [ -n "$APP_DOMAIN" ] && printf 'FROM_EMAIL=noreply@%s\n' "$APP_DOMAIN" >> deploy.env
+          if [ -n "$ADMIN_EMAIL" ]; then
+            for v in ADMIN_EMAIL ADMIN_NAME INSTITUTION_NAME TEACHER_EMAIL TEACHER_NAME HALAQA; do one_line "$v" "${!v}"; done
+            [ -n "$ADMIN_NAME" ] && [ -n "$INSTITUTION_NAME" ] || { echo "::error::With admin_email, give admin_name and institution_name too."; exit 1; }
+            printf '%s\n' --slug main --name "$INSTITUTION_NAME" --plan madrasa_pro --admin-email "$ADMIN_EMAIL" --admin-name "$ADMIN_NAME" > bootstrap.args
+            if [ -n "$TEACHER_EMAIL" ]; then
+              printf '%s\n' --teacher-email "$TEACHER_EMAIL" --teacher-name "${TEACHER_NAME:-معلمة}" >> bootstrap.args
+              [ -n "$HALAQA" ] && printf '%s\n' --halaqa "$HALAQA" >> bootstrap.args
+            fi
+          fi
+
+      - name: Copy the source to the server
+        run: |
+          SSH="ssh -i $HOME/.ssh/id_deploy -o BatchMode=yes -o ConnectTimeout=20 $VPS_USER@$VPS_HOST"
+          $SSH "mkdir -p $REMOTE_DIR"
+          git archive --format=tar HEAD | $SSH "tar -x -C $REMOTE_DIR"
+          tar -c deploy.env $( [ -f bootstrap.args ] && echo bootstrap.args ) | $SSH "tar -x -C $REMOTE_DIR"
+
+      - name: Build and start on the server
+        run: ssh -i ~/.ssh/id_deploy -o BatchMode=yes -o ServerAliveInterval=30 "$VPS_USER@$VPS_HOST" "bash $REMOTE_DIR/scripts/deploy-remote.sh"
+
+      - name: Check it from outside
+        env:
+          APP_DOMAIN: ${{ inputs.app_domain }}
+          API_DOMAIN: ${{ inputs.api_domain }}
+        run: |
+          for i in $(seq 1 20); do
+            if curl -fsS -m 15 "https://$API_DOMAIN/v1/health"; then echo; curl -fsS -m 15 -o /dev/null -w "website: HTTP %{http_code}\n" "https://$APP_DOMAIN/auth/login" && exit 0; fi
+            sleep 10
+          done
+          echo "::error::The server started, but https://$API_DOMAIN is not answering from outside. Check that the DNS records for $APP_DOMAIN and $API_DOMAIN point at the server and that ports 80 and 443 are open."
+          exit 1
+
+      - name: Remove the key
+        if: always()
+        run: rm -f ~/.ssh/id_deploy deploy.env bootstrap.args
