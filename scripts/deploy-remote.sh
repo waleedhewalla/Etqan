@@ -60,6 +60,73 @@ if [ -n "$(get LIVE_DOMAIN)" ]; then
   FILES+=(-f compose.live.yml)
 fi
 
+# ── A proxy that is already there ──
+# Some servers run one Caddy container for several sites, and it holds ports 80 and 443. Itqan then must not start
+# its own: it joins that proxy's network and adds its sites to that proxy's Caddyfile.
+PROXY="${SHARED_PROXY_CONTAINER:-caddy-proxy}"
+SHARED=""
+if docker ps --format '{{.Names}}' | grep -qx "$PROXY"; then
+  SHARED=1
+  PROXY_NETWORK="$(docker inspect "$PROXY" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}' | awk '{print $1}')"
+  [ -n "$PROXY_NETWORK" ] || { echo "ERROR: the proxy container $PROXY has no Docker network." >&2; exit 1; }
+  export PROXY_NETWORK
+  say "Shared proxy found ($PROXY, network $PROXY_NETWORK): Itqan will not start its own Caddy"
+  FILES+=(-f compose.shared-proxy.yml)
+  [ -n "$(get LIVE_DOMAIN)" ] && FILES+=(-f compose.shared-proxy.live.yml)
+fi
+
+proxy_caddyfile() { # the host path of the file the proxy reads as /etc/caddy/Caddyfile
+  local bind src dst
+  while IFS= read -r bind; do
+    src="${bind%%:*}"; dst="${bind#*:}"; dst="${dst%%:*}"
+    if [ "$dst" = /etc/caddy/Caddyfile ] && [ -f "$src" ]; then echo "$src"; return 0; fi
+    if [ "$dst" = /etc/caddy ] && [ -f "$src/Caddyfile" ]; then echo "$src/Caddyfile"; return 0; fi
+  done < <(docker inspect "$PROXY" --format '{{range .HostConfig.Binds}}{{println .}}{{end}}')
+  return 1
+}
+
+register_with_proxy() {
+  local file begin end tmp backup name
+  begin="# >>> itqan (managed by scripts/deploy-remote.sh: do not edit between these lines)"
+  end="# <<< itqan"
+  file="$(proxy_caddyfile)" || { echo "ERROR: could not find the Caddyfile of $PROXY. Add the sites by hand (see docs/DEPLOY.md)." >&2; return 1; }
+  say "Adding Itqan's sites to the proxy ($file)"
+  backup="$file.before-itqan-$(date +%F-%H%M%S)"
+  cp -p "$file" "$backup"
+
+  tmp="$(mktemp)"
+  # everything except our own block from an earlier run
+  awk -v b="$begin" -v e="$end" '$0==b{skip=1;next} $0==e{skip=0;next} !skip' "$file" > "$tmp"
+  for name in "$(get APP_DOMAIN)" "$(get API_DOMAIN)" "$(get LIVE_DOMAIN)"; do
+    [ -n "$name" ] || continue
+    if grep -qE "^[[:space:]]*(https?://)?${name//./\\.}([[:space:],:{]|\$)" "$tmp"; then
+      rm -f "$tmp" "$backup"
+      echo "ERROR: $name is already set up in the proxy's Caddyfile by something else. Remove that block first; nothing was changed." >&2
+      return 1
+    fi
+  done
+  {
+    printf '\n%s\n' "$begin"
+    printf '%s {\n\tencode zstd gzip\n\treverse_proxy itqan-web:3000\n}\n' "$(get APP_DOMAIN)"
+    printf '%s {\n\tencode zstd gzip\n\trequest_body {\n\t\tmax_size 12MB\n\t}\n\treverse_proxy itqan-api:4000\n}\n' "$(get API_DOMAIN)"
+    [ -n "$(get LIVE_DOMAIN)" ] && printf '%s {\n\treverse_proxy itqan-livekit:7880\n}\n' "$(get LIVE_DOMAIN)"
+    printf '%s\n' "$end"
+  } >> "$tmp"
+  cat "$tmp" > "$file"; rm -f "$tmp"     # same file, so the container's mount still sees it
+
+  # Other sites live in this file: check it before the proxy reads it, and put the old one back if it is wrong.
+  if docker exec "$PROXY" caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1 \
+     && docker exec "$PROXY" caddy reload --config /etc/caddy/Caddyfile; then
+    echo "Proxy reloaded. The file as it was: $backup"
+    ls -1t "$file".before-itqan-* 2>/dev/null | tail -n +4 | xargs -r rm -f
+  else
+    cat "$backup" > "$file"
+    docker exec "$PROXY" caddy reload --config /etc/caddy/Caddyfile >/dev/null 2>&1 || true
+    echo "ERROR: the proxy rejected the new configuration, so the old one was put back. The other sites are unaffected." >&2
+    return 1
+  fi
+}
+
 # ── Firewall (only if ufw is already on; a provider's own firewall is set in its dashboard) ──
 if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -q "Status: active"; then
   say "Opening ports in ufw"
@@ -77,6 +144,8 @@ fi
 
 say "Building and starting (the first build takes several minutes)"
 docker compose "${FILES[@]}" up -d --build --remove-orphans
+
+[ -z "$SHARED" ] || register_with_proxy
 
 say "Loading the Quran text (skipped when already complete)"
 docker compose "${FILES[@]}" run --rm api node dist/quran-seed.mjs

@@ -1,0 +1,25 @@
+# For a server where another reverse proxy already holds ports 80 and 443 (one Caddy container shared by several
+# sites). Itqan's own Caddy is not started; the web app and the API join that proxy's Docker network under fixed
+# names, and scripts/deploy-remote.sh adds Itqan's sites to the proxy's Caddyfile.
+#
+#   PROXY_NETWORK=<the proxy's network> docker compose -f compose.prod.yml -f compose.shared-proxy.yml up -d
+#
+# scripts/deploy-remote.sh chooses this by itself when it finds the shared proxy container.
+services:
+  caddy:
+    profiles: ["own-proxy"]   # never started in this mode
+
+  web:
+    networks:
+      default: {}
+      proxy: { aliases: [itqan-web] }
+
+  api:
+    networks:
+      default: {}
+      proxy: { aliases: [itqan-api] }
+
+networks:
+  proxy:
+    external: true
+    name: ${PROXY_NETWORK:?set PROXY_NETWORK to the shared proxy's Docker network}

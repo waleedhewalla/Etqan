@@ -52,6 +52,13 @@ up the database first (`/opt/itqan/backups`, last 7 kept).
    and a halaqa) to create the institution; the halaqa's join code is printed in the run's log. Leave those empty on later runs.
 5. Open the firewall for 80, 443 (tcp and udp), and for live lessons 7881/tcp and 7882/udp, in your provider's dashboard.
 
+**A server that already runs other sites.** If a Caddy container named `caddy-proxy` is running (one proxy shared by several
+sites, holding ports 80 and 443), the deploy does not start Itqan's own Caddy. The web app, the API and the media server
+join that proxy's Docker network as `itqan-web`, `itqan-api` and `itqan-livekit`, and Itqan's three sites are written into
+the proxy's Caddyfile between `# >>> itqan` and `# <<< itqan`. The file is copied first, the new one is validated before the
+proxy reloads, and the copy is put back if it is rejected; a name that some other block already serves stops the deploy
+with nothing changed. A different container name: set `SHARED_PROXY_CONTAINER` on the server.
+
 The manual steps below do the same thing by hand.
 
 ## First deployment
